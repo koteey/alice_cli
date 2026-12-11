@@ -1,0 +1,5 @@
+alice_config.json
+*.ogg
+*.zip
+__pycache__/
+*.pyc

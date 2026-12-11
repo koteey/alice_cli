@@ -1,0 +1,15 @@
+{
+  "auth_token": "51ae06cc-5c8f-48dc-93ae-7214517679e6",
+  "oauth_token": "YOUR_YANDEX_OAUTH_TOKEN",
+  "device_id": "YOUR_SPEAKER_DEVICE_ID",
+  "device_model": "cucumber",
+  "device_manufacturer": "Yandex",
+  "platform": "Linux",
+  "os_version": "5.4.180",
+  "app_id": "aliced",
+  "app_version": "1.0",
+  "supported_features": [
+    "supports_streaming_response"
+  ],
+  "experiments": []
+}
