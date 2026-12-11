@@ -254,14 +254,23 @@ class AliceClient:
                 if name == "InvalidAuth":
                     raise RuntimeError(f"UniProxy auth error: {directive}")
                 if name == "VinsResponse":
-                    resp = directive.get("payload", {}).get("response", {})
-                    answer_text = resp.get("card", {}).get("text", "")
+                    v_payload = directive.get("payload") or {}
+                    resp = v_payload.get("response") or {}
+                    answer_text = (resp.get("card") or {}).get("text", "")
                     if not answer_text:
-                        cards = resp.get("cards", [])
+                        cards = resp.get("cards") or []
                         if cards:
-                            answer_text = cards[0].get("text", "")
+                            answer_text = (cards[0] or {}).get("text", "")
+                    voice_resp = v_payload.get("voice_response") or {}
+                    speech_text = ((voice_resp.get("output_speech") or {}).get("text") or "").strip()
+                    if not answer_text:
+                        answer_text = speech_text
+                    if not answer_text:
+                        dirs = [d.get("name") for d in (resp.get("directives") or []) if isinstance(d, dict) and d.get("name")]
+                        if dirs:
+                            answer_text = f"[директива: {', '.join(dirs)}]"
                     got_vins = True
-                    if not voice_session:
+                    if not voice_session or not speech_text:
                         break
 
             streamctrl = msg.get("streamcontrol")
