@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import datetime
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -142,6 +144,8 @@ def build_application(cfg: dict) -> dict:
         "device_id": cfg["device_id"],
         "lang": cfg.get("lang", "ru-RU"),
         "timezone": cfg.get("timezone", "Europe/Moscow"),
+        "client_time": datetime.datetime.now().strftime("%Y%m%dT%H%M%S"),
+        "timestamp": str(int(time.time())),
     }
 
 
