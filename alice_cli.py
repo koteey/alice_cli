@@ -271,47 +271,56 @@ class AliceClient:
         self.sequence_number: int = 1
         self.ws: RawWebSocket | None = None
 
-    def connect(self) -> None:
-        self.close()
-        ws = RawWebSocket(DEFAULT_HOST, DEFAULT_PORT, DEFAULT_PATH, timeout=15.0)
-        if self.pro:
-            app_pb = _build_client_info_pb(self.cfg, self.uuid)
-            hdr = _pb_str(1, str(uuid.uuid4())) + _pb_varint(4, 1)
-            sync = (
-                _pb_str(1, self.cfg["oauth_token"])
-                + _pb_str(2, self.cfg["auth_token"])
-                + _pb_bytes(3, app_pb)
-            )
-            ws.send_binary(b"AAPI" + _pb_bytes(1, _pb_bytes(1, hdr) + _pb_bytes(5, sync)))
-            self.ws = ws
-            return
+    def connect(self, max_retries: int = 3) -> None:
+        last_err: Exception | None = None
+        for attempt in range(max_retries):
+            self.close()
+            try:
+                ws = RawWebSocket(DEFAULT_HOST, DEFAULT_PORT, DEFAULT_PATH, timeout=15.0)
+                if self.pro:
+                    app_pb = _build_client_info_pb(self.cfg, self.uuid)
+                    hdr = _pb_str(1, str(uuid.uuid4())) + _pb_varint(4, 1)
+                    sync = (
+                        _pb_str(1, self.cfg["oauth_token"])
+                        + _pb_str(2, self.cfg["auth_token"])
+                        + _pb_bytes(3, app_pb)
+                    )
+                    ws.send_binary(b"AAPI" + _pb_bytes(1, _pb_bytes(1, hdr) + _pb_bytes(5, sync)))
+                    self.ws = ws
+                    return
 
-        sync_payload = {
-            "auth_token": self.cfg["auth_token"],
-            "oauth_token": self.cfg["oauth_token"],
-            "uuid": self.uuid,
-            "vins": {"application": build_application(self.cfg)},
-            "format": "audio/opus",
-            "voice": self.voice,
-        }
-        if self.cfg.get("supported_features"):
-            sync_payload["supported_features"] = self.cfg["supported_features"]
-
-        ws.send_text(
-            json.dumps(
-                {
-                    "event": {
-                        "header": {
-                            "namespace": "System",
-                            "name": "SynchronizeState",
-                            "messageId": str(uuid.uuid4()),
-                        },
-                        "payload": sync_payload,
-                    }
+                sync_payload = {
+                    "auth_token": self.cfg["auth_token"],
+                    "oauth_token": self.cfg["oauth_token"],
+                    "uuid": self.uuid,
+                    "vins": {"application": build_application(self.cfg)},
+                    "format": "audio/opus",
+                    "voice": self.voice,
                 }
-            )
-        )
-        self.ws = ws
+                if self.cfg.get("supported_features"):
+                    sync_payload["supported_features"] = self.cfg["supported_features"]
+
+                ws.send_text(
+                    json.dumps(
+                        {
+                            "event": {
+                                "header": {
+                                    "namespace": "System",
+                                    "name": "SynchronizeState",
+                                    "messageId": str(uuid.uuid4()),
+                                },
+                                "payload": sync_payload,
+                            }
+                        }
+                    )
+                )
+                self.ws = ws
+                return
+            except (ssl.SSLError, OSError, EOFError, ConnectionError, TimeoutError) as exc:
+                last_err = exc
+                if attempt + 1 < max_retries:
+                    time.sleep(1.0)
+        raise ConnectionError(f"Не удалось подключиться после {max_retries} попыток: {last_err}") from last_err
 
     def close(self) -> None:
         if self.ws is not None:
