@@ -75,6 +75,9 @@ class RawWebSocket:
     def send_text(self, text: str) -> None:
         self._send_frame(0x1, text.encode("utf-8"))
 
+    def send_binary(self, data: bytes) -> None:
+        self._send_frame(0x2, data)
+
     def send_pong(self, payload: bytes = b"") -> None:
         self._send_frame(0xA, payload)
 
@@ -149,12 +152,120 @@ def build_application(cfg: dict) -> dict:
     }
 
 
+def _pb_varint_raw(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | 0x80 if n else b)
+        if not n:
+            return bytes(out)
+
+
+def _pb_varint(field: int, val: int) -> bytes:
+    return _pb_varint_raw((field << 3) | 0) + _pb_varint_raw(val)
+
+
+def _pb_bytes(field: int, data: bytes) -> bytes:
+    return _pb_varint_raw((field << 3) | 2) + _pb_varint_raw(len(data)) + data
+
+
+def _pb_str(field: int, s: str) -> bytes:
+    return _pb_bytes(field, s.encode("utf-8"))
+
+
+def _pb_read_varint(b: bytes, i: int) -> tuple[int | None, int]:
+    val = shift = 0
+    while i < len(b):
+        byte = b[i]
+        i += 1
+        val |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return val, i
+        shift += 7
+    return None, i
+
+
+def _pb_parse_raw(b: bytes) -> list[tuple[int, int, object]]:
+    i = 0
+    out: list[tuple[int, int, object]] = []
+    while i < len(b):
+        tag, i = _pb_read_varint(b, i)
+        if not tag:
+            break
+        f, w = tag >> 3, tag & 7
+        if w == 0:
+            v, i = _pb_read_varint(b, i)
+            if v is None:
+                break
+            out.append((f, w, v))
+        elif w == 2:
+            ln, i = _pb_read_varint(b, i)
+            if ln is None or i + ln > len(b):
+                break
+            out.append((f, w, b[i : i + ln]))
+            i += ln
+        elif w == 5:
+            out.append((f, w, b[i : i + 4]))
+            i += 4
+        elif w == 1:
+            out.append((f, w, b[i : i + 8]))
+            i += 8
+        else:
+            break
+    return out
+
+
+def _decode_pro_response(raw: bytes) -> tuple[str, bool]:
+    """Extract full UTF-8 text and is_final flag from DeferredAliceResponse.serialized_response."""
+    is_final = False
+    full_text = ""
+    for f, w, v in _pb_parse_raw(raw):
+        if f == 4 and w == 0 and v == 1:
+            is_final = True
+        if f == 1 and w == 2 and isinstance(v, bytes):
+            for sf, sw, sv in _pb_parse_raw(v):
+                if sf == 1 and sw == 2 and isinstance(sv, bytes):
+                    txt = sv.decode("utf-8", "replace").strip()
+                    if txt:
+                        full_text = txt
+                elif sf == 4 and sw == 2 and isinstance(sv, bytes) and not full_text:
+                    # Fallback: simple_text card (field 2 inside card)
+                    for cf, cw, cv in _pb_parse_raw(sv):
+                        if cf == 2 and cw == 2 and isinstance(cv, bytes):
+                            txt = cv.decode("utf-8", "replace").strip()
+                            if txt:
+                                full_text = txt
+    return full_text, is_final
+
+
+def _build_client_info_pb(cfg: dict, client_uuid: str) -> bytes:
+    now = datetime.datetime.now()
+    return (
+        _pb_str(1, cfg["app_id"])
+        + _pb_str(2, cfg["app_version"])
+        + _pb_str(3, "1.0")
+        + _pb_str(4, cfg.get("platform", "Linux"))
+        + _pb_str(5, client_uuid)
+        + _pb_str(6, cfg["device_id"])
+        + _pb_str(7, cfg.get("lang", "ru-RU"))
+        + _pb_str(8, now.strftime("%Y%m%dT%H%M%S"))
+        + _pb_str(9, cfg.get("timezone", "Europe/Moscow"))
+        + _pb_str(10, str(int(time.time())))
+        + _pb_str(11, cfg["device_model"])
+        + _pb_str(12, cfg.get("device_manufacturer", "Yandex"))
+        + _pb_str(19, cfg.get("firmware", "0.369.1.50.4794663100.20261021.160"))
+        + _pb_varint(23, 1)
+    )
+
+
 class AliceClient:
     """UniProxy client with automatic reconnect on dropped TLS/WebSocket connections."""
 
-    def __init__(self, cfg: dict, voice: str) -> None:
+    def __init__(self, cfg: dict, voice: str, pro: bool = False) -> None:
         self.cfg = cfg
         self.voice = voice
+        self.pro = pro
         self.uuid = cfg.get("uuid") or uuid.uuid4().hex
         self.prev_req_id: str | None = None
         self.sequence_number: int = 1
@@ -163,6 +274,18 @@ class AliceClient:
     def connect(self) -> None:
         self.close()
         ws = RawWebSocket(DEFAULT_HOST, DEFAULT_PORT, DEFAULT_PATH, timeout=15.0)
+        if self.pro:
+            app_pb = _build_client_info_pb(self.cfg, self.uuid)
+            hdr = _pb_str(1, str(uuid.uuid4())) + _pb_varint(4, 1)
+            sync = (
+                _pb_str(1, self.cfg["oauth_token"])
+                + _pb_str(2, self.cfg["auth_token"])
+                + _pb_bytes(3, app_pb)
+            )
+            ws.send_binary(b"AAPI" + _pb_bytes(1, _pb_bytes(1, hdr) + _pb_bytes(5, sync)))
+            self.ws = ws
+            return
+
         sync_payload = {
             "auth_token": self.cfg["auth_token"],
             "oauth_token": self.cfg["oauth_token"],
@@ -375,7 +498,121 @@ class AliceClient:
                     self.connect()
         raise RuntimeError(f"Не удалось выполнить запрос после {max_retries + 1} попыток: {last_err}") from last_err
 
+    def _query_pro_once(self, text: str, voice_session: bool) -> tuple[str, bytes]:
+        if self.ws is None:
+            self.connect()
+        assert self.ws is not None
+
+        req_id = str(uuid.uuid4())
+        msg_id = str(uuid.uuid4())
+        app_pb = _build_client_info_pb(self.cfg, self.uuid)
+
+        exps_pb = b"".join(
+            _pb_bytes(1, _pb_str(1, e) + _pb_bytes(2, _pb_str(1, "1")))
+            for e in self.cfg.get("experiments", [])
+        )
+        add_opts = _pb_str(1, self.cfg["oauth_token"])
+        for feat in self.cfg.get("supported_features", []):
+            add_opts += _pb_str(4, feat)
+        add_opts += _pb_varint(23, 10)
+
+        ev_inner = _pb_varint(1, 2) + _pb_str(5, text)
+        req_body = (
+            _pb_bytes(1, ev_inner)
+            + (exps_pb and _pb_bytes(3, exps_pb) or b"")
+            + _pb_bytes(5, add_opts)
+            + _pb_varint(6, 1 if voice_session else 0)
+            + _pb_str(14, "directive")
+            + _pb_bytes(17, bytes.fromhex("12120801100118012001280130013801400148015200"))
+        )
+        req_hdr = (
+            _pb_varint(1, 2)
+            + _pb_varint(2, 3)
+            + _pb_varint(3, self.sequence_number)
+            + _pb_str(4, req_id)
+            + _pb_str(5, self.cfg["device_id"])
+        )
+        alice_req = (
+            _pb_bytes(2, app_pb)
+            + _pb_bytes(3, req_body)
+            + _pb_bytes(11, req_hdr)
+            + _pb_str(13, self.cfg.get("firmware", "0.369.1.50.4794663100.20261021.160"))
+            + _pb_str(18, self.cfg.get("lang", "ru-RU"))
+        )
+        ev_hdr = _pb_str(1, msg_id) + _pb_varint(4, self.sequence_number + 1) + _pb_str(8, req_id)
+        self.ws.send_binary(b"AAPI" + _pb_bytes(1, _pb_bytes(1, ev_hdr) + _pb_bytes(2, alice_req)))
+        self.prev_req_id = req_id
+        self.sequence_number += 1
+
+        answer_text = ""
+        last_sr: bytes | None = None
+        audio_chunks: list[bytes] = []
+        got_response = False
+        has_speak = False
+
+        while True:
+            try:
+                opcode, payload = self.ws.recv_frame()
+            except (TimeoutError, socket.timeout):
+                if got_response:
+                    break
+                raise
+
+            if opcode == 8:
+                if got_response:
+                    break
+                raise EOFError("Server closed WebSocket before response")
+            if opcode == 9:
+                self.ws.send_pong(payload)
+                continue
+            if opcode == 2:
+                if len(payload) > 4 and not payload.startswith(b"AAPI"):
+                    audio_chunks.append(payload[4:])
+                continue
+            if opcode != 1:
+                continue
+
+            msg = json.loads(payload.decode("utf-8", "replace"))
+            directive = msg.get("directive")
+            if directive:
+                name = directive.get("header", {}).get("name")
+                dir_payload = directive.get("payload") or {}
+                if name == "InvalidAuth":
+                    raise RuntimeError(f"UniProxy auth error: {directive}")
+                if name == "Speak":
+                    has_speak = True
+                if "serialized_response" in dir_payload:
+                    last_sr = base64.b64decode(dir_payload["serialized_response"])
+                    decoded_text, is_final = _decode_pro_response(last_sr)
+                    if decoded_text:
+                        answer_text = decoded_text
+                    got_response = True
+                    if is_final and not voice_session:
+                        break
+                elif name == "VinsResponse":
+                    resp = dir_payload.get("response") or {}
+                    card_txt = (resp.get("card") or {}).get("text", "")
+                    if card_txt:
+                        answer_text = card_txt
+                        got_response = True
+                    if not dir_payload.get("force_server_request") and not voice_session and card_txt:
+                        break
+                elif name == "EventException":
+                    err = (dir_payload.get("error") or {}).get("message", str(dir_payload))
+                    raise RuntimeError(f"UniProxy error: {err}")
+
+            streamctrl = msg.get("streamcontrol")
+            if streamctrl and streamctrl.get("action") == 0 and (got_response or has_speak):
+                break
+
+        return answer_text, b"".join(audio_chunks)
+
     def query(self, text: str, voice_session: bool = True, max_retries: int = 2) -> tuple[str, bytes]:
+        if self.pro:
+            return self._run_with_reconnect(
+                lambda: self._query_pro_once(text, voice_session=voice_session),
+                max_retries=max_retries,
+            )
         return self._run_with_reconnect(
             lambda: self._query_once(text, voice_session=voice_session),
             max_retries=max_retries,
@@ -440,20 +677,21 @@ def main() -> int:
     parser.add_argument("-c", "--config", type=Path, default=DEFAULT_CONFIG_PATH, help="Путь к alice_config.json")
     parser.add_argument("-o", "--output", type=Path, default=Path("alice_reply.ogg"), help="Куда сохранять .ogg")
     parser.add_argument("--voice", default="shitova.gpu", help="Голос TTS (по умолчанию shitova.gpu)")
+    parser.add_argument("--pro", action="store_true", help="Режим Алиса Про / YandexGPT через протокол b'AAPI' (по умолчанию классический режим 2017)")
     parser.add_argument("--tts", action="store_true", help="Режим прямого синтеза речи (озвучить введённый текст)")
     parser.add_argument("--no-audio", action="store_true", help="Только текст, без скачивания озвучки")
     parser.add_argument("--play", action="store_true", help="Автоматически воспроизводить ответ (ffplay/mpv)")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
-    client = AliceClient(cfg, voice=args.voice)
+    client = AliceClient(cfg, voice=args.voice, pro=args.pro)
     client.connect()
     try:
         if args.prompt:
             handle_turn(client, args.prompt, args.output, not args.no_audio, args.play, tts_only=args.tts)
             return 0
 
-        mode = "TTS-режим" if args.tts else "Интерактивный режим"
+        mode = "TTS-режим" if args.tts else ("Режим Алиса Про (YandexGPT)" if args.pro else "Интерактивный режим (2017)")
         print(f"{mode} (Ctrl+C или пустая строка для выхода).")
         idx = 1
         while True:
