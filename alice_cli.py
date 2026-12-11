@@ -155,6 +155,9 @@ class AliceClient:
     def __init__(self, cfg: dict, voice: str) -> None:
         self.cfg = cfg
         self.voice = voice
+        self.uuid = cfg.get("uuid") or uuid.uuid4().hex
+        self.prev_req_id: str | None = None
+        self.sequence_number: int = 1
         self.ws: RawWebSocket | None = None
 
     def connect(self) -> None:
@@ -163,7 +166,7 @@ class AliceClient:
         sync_payload = {
             "auth_token": self.cfg["auth_token"],
             "oauth_token": self.cfg["oauth_token"],
-            "uuid": self.cfg.get("uuid") or uuid.uuid4().hex,
+            "uuid": self.uuid,
             "vins": {"application": build_application(self.cfg)},
             "format": "audio/opus",
             "voice": self.voice,
@@ -199,8 +202,16 @@ class AliceClient:
 
         app = build_application(self.cfg)
         exps = {e: "1" for e in self.cfg.get("experiments", [])}
+        req_id = str(uuid.uuid4())
+        req_header: dict[str, object] = {
+            "request_id": req_id,
+            "sequence_number": self.sequence_number,
+        }
+        if self.prev_req_id:
+            req_header["prev_req_id"] = self.prev_req_id
+
         req_payload = {
-            "header": {"request_id": str(uuid.uuid4())},
+            "header": req_header,
             "request": {
                 "event": {"type": "text_input", "text": text},
                 "voice_session": voice_session,
@@ -224,6 +235,8 @@ class AliceClient:
                 }
             )
         )
+        self.prev_req_id = req_id
+        self.sequence_number += 1
 
         answer_text = ""
         audio_chunks: list[bytes] = []
