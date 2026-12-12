@@ -281,12 +281,10 @@ class AliceClient:
                 if self.pro:
                     app_pb = _build_client_info_pb(self.cfg, self.uuid)
                     hdr = _pb_str(1, str(uuid.uuid4())) + _pb_varint(4, 1)
-                    tts_opts = _pb_str(1, "audio/opus") + _pb_str(2, self.voice)
                     sync = (
                         _pb_str(1, self.cfg["oauth_token"])
                         + _pb_str(2, self.cfg["auth_token"])
                         + _pb_bytes(3, app_pb)
-                        + _pb_bytes(6, tts_opts)
                     )
                     ws.send_binary(b"AAPI" + _pb_bytes(1, _pb_bytes(1, hdr) + _pb_bytes(5, sync)))
                     self.ws = ws
@@ -618,6 +616,8 @@ class AliceClient:
             if streamctrl and streamctrl.get("action") == 0 and (got_response or has_speak):
                 break
 
+        if voice_session and answer_text and self.voice not in ("shitova.gpu", "shitova"):
+            return answer_text, self._tts_once(answer_text)
         return answer_text, b"".join(audio_chunks)
 
     def query(self, text: str, voice_session: bool = True, max_retries: int = 2) -> tuple[str, bytes]:
