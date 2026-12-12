@@ -269,6 +269,7 @@ class AliceClient:
         self.uuid = cfg.get("uuid") or uuid.uuid4().hex
         self.prev_req_id: str | None = None
         self.sequence_number: int = 1
+        self.last_directives: list[dict] = []
         self.ws: RawWebSocket | None = None
 
     def connect(self, max_retries: int = 3) -> None:
@@ -280,10 +281,12 @@ class AliceClient:
                 if self.pro:
                     app_pb = _build_client_info_pb(self.cfg, self.uuid)
                     hdr = _pb_str(1, str(uuid.uuid4())) + _pb_varint(4, 1)
+                    tts_opts = _pb_str(1, "audio/opus") + _pb_str(2, self.voice)
                     sync = (
                         _pb_str(1, self.cfg["oauth_token"])
                         + _pb_str(2, self.cfg["auth_token"])
                         + _pb_bytes(3, app_pb)
+                        + _pb_bytes(6, tts_opts)
                     )
                     ws.send_binary(b"AAPI" + _pb_bytes(1, _pb_bytes(1, hdr) + _pb_bytes(5, sync)))
                     self.ws = ws
@@ -600,6 +603,7 @@ class AliceClient:
                         break
                 elif name == "VinsResponse":
                     resp = dir_payload.get("response") or {}
+                    self.last_directives = resp.get("directives") or []
                     card_txt = (resp.get("card") or {}).get("text", "")
                     if card_txt:
                         answer_text = card_txt
